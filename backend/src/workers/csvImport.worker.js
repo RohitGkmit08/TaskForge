@@ -1,9 +1,3 @@
-/**
- *  Here 3 things would be happening -
- * a. "csv-import-queue" tells the worker which queue to listen to.
- * b. The async function is the processor. BullMQ calls it when a job is picked up.
- * c. "connection" tells the worker how to communicate with Redis.
- */
 
 require("dotenv").config();
 
@@ -12,12 +6,12 @@ const { Worker } = require("bullmq");
 const connection = require("../config/redis");
 const connectDB = require("../config/db");
 const Job = require("../models/Job");
+const { processCsvImport } = require("../services/csvImport.service");
 
 async function startWorker() {
-  // Step 1 -  Establish MongoDB connection
+  // Establish MongoDB connection before processing jobs.
   await connectDB();
 
-  // Step 2 - Start BullMQ worker
   const worker = new Worker(
     "csv-import-queue",
 
@@ -27,19 +21,40 @@ async function startWorker() {
       try {
         console.log("Worker picked up job:", job.id);
 
-        // Step 3 -  Mark job as PROCESSING
-        await Job.findByIdAndUpdate(mongoJobId, {
-          status: "PROCESSING",
-          $inc: { attempts: 1 },
-        });
+        // Retrieve the job and atomically mark it as PROCESSING.
+        const mongoJob = await Job.findByIdAndUpdate(
+          mongoJobId,
+          {
+            status: "PROCESSING",
+            $inc: { attempts: 1 },
+          },
+          // Return the updated document instead of the original document.
+          { returnDocument: "after" }
+        );
 
-        // Actual CSV processing will be implemented later.
-        const result = {
-          received: true,
-          message: "Worker execution verified",
-        };
+        if (!mongoJob) {
+          throw new Error(`Job not found in MongoDB: ${mongoJobId}`);
+        }
 
-        // Step 4 -  Mark job as COMPLETED
+        // Validate the CSV file path before starting the import.
+        if (
+          !mongoJob.payload ||
+          typeof mongoJob.payload.filePath !== "string" ||
+          mongoJob.payload.filePath.trim() === ""
+        ) {
+          throw new Error(
+            `Job ${mongoJobId} is missing a valid payload.filePath`
+          );
+        }
+
+        // Delegate CSV parsing, validation, batching and persistence.
+        const result = await processCsvImport(
+          mongoJob.payload.filePath,
+          mongoJobId,
+          mongoJob.payload.batchSize
+        );
+
+        // Store the import summary and mark the job as completed.
         await Job.findByIdAndUpdate(mongoJobId, {
           status: "COMPLETED",
           progress: 100,
@@ -50,17 +65,20 @@ async function startWorker() {
         return result;
 
       } catch (error) {
-        // Step 5 -  Mark job as FAILED
+        // Persist failure details in MongoDB.
         await Job.findByIdAndUpdate(mongoJobId, {
           status: "FAILED",
           error: error.message,
         });
 
+        // Rethrow so BullMQ knows the processor failed
+        // and can apply its configured retry policy.
         throw error;
       }
     },
 
     {
+      // Redis connection used by BullMQ to communicate with the queue.
       connection,
     }
   );

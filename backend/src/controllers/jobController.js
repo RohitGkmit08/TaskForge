@@ -11,7 +11,33 @@ async function createJob(req, res, next) {
       });
     }
 
-    const job = await jobService.createJob({ type, payload });
+    let normalizedPayload = payload;
+
+    if (type === "CSV_IMPORT") {
+      const { filePath, batchSize } = payload;
+
+      if (typeof filePath !== "string" || filePath.trim() === "") {
+        return res.status(400).json({
+          message: "payload.filePath must be a non-empty string",
+        });
+      }
+
+      if (
+        batchSize !== undefined &&
+        (!Number.isInteger(batchSize) || batchSize <= 0)
+      ) {
+        return res.status(400).json({
+          message: "payload.batchSize must be a positive integer",
+        });
+      }
+
+      normalizedPayload = {
+        filePath: filePath.trim(),
+        batchSize: batchSize ?? 100,
+      };
+    }
+
+    const job = await jobService.createJob({ type, payload: normalizedPayload });
     return res.status(201).json({ job });
 
   } catch (error) {
