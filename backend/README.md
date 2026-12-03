@@ -265,7 +265,8 @@ Submits a background task for asynchronous execution.
 {
   "type": "CSV_IMPORT",
   "payload": {
-    "fileUrl": "sample-validation.csv"
+    "filePath": "/absolute/path/to/users.csv",
+    "batchSize": 100
   }
 }
 ```
@@ -273,6 +274,8 @@ Submits a background task for asynchronous execution.
 #### Request Validation Rules
 - `type` is required and must match supported job types (`CSV_IMPORT`).
 - `payload` is required and must be an object (not an array or scalar).
+- `payload.filePath` is required and must be a non-empty string.
+- `payload.batchSize` is optional (defaults to `100`) and, when provided, must be a positive integer.
 
 #### Responses
 - **201 Created**: Job created and enqueued.
@@ -283,7 +286,8 @@ Submits a background task for asynchronous execution.
     "type": "CSV_IMPORT",
     "status": "QUEUED",
     "payload": {
-      "fileUrl": "sample-validation.csv"
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 0,
     "attempts": 0,
@@ -319,13 +323,16 @@ Retrieves the current execution status, progress, and result of a job.
     "type": "CSV_IMPORT",
     "status": "COMPLETED",
     "payload": {
-      "fileUrl": "sample-validation.csv"
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 100,
     "attempts": 1,
     "result": {
-      "received": true,
-      "message": "Worker execution verified"
+      "totalRecords": 5,
+      "validRecords": 4,
+      "invalidRecords": 1,
+      "batchesProcessed": 1
     },
     "error": null,
     "createdAt": "2026-11-29T18:00:00.000Z",

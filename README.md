@@ -258,6 +258,8 @@ Submits a new asynchronous task. The API validates the payload, creates a persis
 | :--- | :--- | :--- | :--- |
 | `type` | String | Yes | Type of job. Currently supported: `"CSV_IMPORT"`. |
 | `payload` | Object | Yes | Task-specific configuration payload (must be a non-array JSON object). |
+| `payload.filePath` | String | Yes | Path to the CSV file on disk. |
+| `payload.batchSize` | Number | No | Positive integer batch size for DB inserts (defaults to `100`). |
 
 #### Example Request
 ```bash
@@ -266,9 +268,8 @@ curl -X POST http://localhost:5001/api/jobs \
   -d '{
     "type": "CSV_IMPORT",
     "payload": {
-      "fileUrl": "https://example.com/datasets/users_data.csv",
-      "delimiter": ",",
-      "batchSize": 500
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     }
   }'
 ```
@@ -281,9 +282,8 @@ curl -X POST http://localhost:5001/api/jobs \
     "type": "CSV_IMPORT",
     "status": "QUEUED",
     "payload": {
-      "fileUrl": "https://example.com/datasets/users_data.csv",
-      "delimiter": ",",
-      "batchSize": 500
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 0,
     "attempts": 0,
@@ -343,15 +343,16 @@ curl -X GET http://localhost:5001/api/jobs/6727a2e5d909f1234567890a
     "type": "CSV_IMPORT",
     "status": "COMPLETED",
     "payload": {
-      "fileUrl": "https://example.com/datasets/users_data.csv",
-      "delimiter": ",",
-      "batchSize": 500
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 100,
     "attempts": 1,
     "result": {
-      "received": true,
-      "message": "Worker execution verified"
+      "totalRecords": 5,
+      "validRecords": 4,
+      "invalidRecords": 1,
+      "batchesProcessed": 1
     },
     "error": null,
     "createdAt": "2026-11-07T15:40:00.000Z",
@@ -409,7 +410,7 @@ When a job is submitted via `jobService.createJob()`:
 - A MongoDB record is created first, generating an `_id` (e.g. `6727a2e5d909f1234567890a`).
 - BullMQ adds the job to `csv-import-queue` with:
   - Job name: `"process-csv-import"`
-  - Data payload: `{ mongoJobId: job._id.toString(), payload: job.payload }`
+  - Data payload: `{ mongoJobId: job._id.toString() }`
   - BullMQ Job ID: `{ jobId: job._id.toString() }`
 - This ensures a 1:1 deterministic mapping between the BullMQ queue item and the MongoDB document.
 
@@ -418,8 +419,8 @@ The worker process (`backend/src/workers/csvImport.worker.js`):
 1. Connects to MongoDB (`connectDB()`) and Redis (`connection` configured with `maxRetriesPerRequest: null`).
 2. Listens on `csv-import-queue`.
 3. When a task is claimed:
-   - Updates MongoDB status to `PROCESSING` and increments `attempts` by 1 (`$inc: { attempts: 1 }`).
-   - Executes the processing logic with the input payload.
+   - Retrieves the `Job` document from MongoDB, updates its status to `PROCESSING`, and increments `attempts` by 1 (`$inc: { attempts: 1 }`).
+   - Executes `processCsvImport(mongoJob.payload.filePath, mongoJobId, mongoJob.payload.batchSize)`.
    - On success: updates MongoDB status to `COMPLETED`, sets `progress` to `100`, records the `result` object, and clears any previous error.
    - On failure: catches the thrown exception, transitions MongoDB status to `FAILED`, persists `error.message`, and emits BullMQ's `failed` event.
 
@@ -479,7 +480,7 @@ To verify the end-to-end flow locally:
    ```bash
    curl -X POST http://localhost:5001/api/jobs \
      -H "Content-Type: application/json" \
-     -d '{"type": "CSV_IMPORT", "payload": {"fileUrl": "https://example.com/test.csv"}}'
+     -d '{"type": "CSV_IMPORT", "payload": {"filePath": "/absolute/path/to/users.csv", "batchSize": 100}}'
    ```
    *Copy the returned `_id`.*
 
@@ -488,7 +489,7 @@ To verify the end-to-end flow locally:
    ```text
    Worker picked up job: 6727a2e5d909f1234567890a
    Job 6727a2e5d909f1234567890a completed
-   Result: { received: true, message: 'Worker execution verified' }
+   Result: { totalRecords: 5, validRecords: 4, invalidRecords: 1, batchesProcessed: 1 }
    ```
 
 7. **Poll Job Status**:
