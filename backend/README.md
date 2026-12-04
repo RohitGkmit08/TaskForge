@@ -95,11 +95,11 @@ Traditional synchronous APIs block the HTTP server when performing heavy operati
  [ Job.create() ] ──> Status: "QUEUED", progress: 0
        │
        ▼
- [ BullMQ.add() ] ──> Queued in Redis ("csv-import-queue")
+ [ BullMQ.add() ] ──> Queued in Redis ("csv-import-queue", data: { mongoJobId })
        │
        ▼
-[ Worker Dequeues ] ──> Status: "PROCESSING", attempts: attempts + 1
-       │
+[ Worker Dequeues ] ──> Fetch Job & set Status: "PROCESSING", attempts: attempts + 1
+       │                Validate payload.filePath
        ▼
 [ Stream Pipeline ] ──> fs.createReadStream -> csv-parser -> validateRecords -> createBatches -> persistBatch
        │
@@ -107,9 +107,14 @@ Traditional synchronous APIs block the HTTP server when performing heavy operati
    │ Success                    │ Failure / Exception
    ▼                            ▼
 [ Status: "COMPLETED" ]     [ Status: "FAILED" ]
-[ progress: 100       ]     [ error: err.message]
-[ result: { ... }     ]
+[ progress: 100       ]     [ error: err.message ]
+[ result: { ... }     ]     (rethrown to BullMQ)
 ```
+
+### Queue & Worker Synchronization
+
+- **Queue Dispatch (`src/services/jobService.js`)**: Creates the MongoDB `Job` document first, then enqueues `"process-csv-import"` on `csv-import-queue` with `{ mongoJobId: job._id.toString() }` and BullMQ option `{ jobId: job._id.toString() }`. If enqueueing fails, the MongoDB job is marked `"FAILED"` with `error.message` before rethrowing.
+- **Worker Execution (`src/workers/csvImport.worker.js`)**: Connects to MongoDB and Redis (`maxRetriesPerRequest: null`), atomically updates the `Job` document to `"PROCESSING"` while incrementing `attempts`, validates `mongoJob.payload.filePath`, and runs `processCsvImport(filePath, mongoJobId, batchSize)`. On failure, it records `"FAILED"` and `error.message` in MongoDB and rethrows so BullMQ registers the failure and can apply retry policies.
 
 ---
 
@@ -190,10 +195,10 @@ cp .env.example .env
 | :--- | :--- | :--- | :--- |
 | `PORT` | Number | `5001` | HTTP port for the Express API server |
 | `NODE_ENV` | String | `development` | Runtime environment (`development`, `production`) |
-| `MONGO_URI` | String | `mongodb://localhost:27017/taskforge` | MongoDB connection connection string |
+| `MONGO_URI` | String | `mongodb://localhost:27017/taskforge` | MongoDB connection string |
 | `REDIS_HOST` | String | `127.0.0.1` | Redis server hostname |
 | `REDIS_PORT` | Number | `6379` | Redis server port |
-| `REDIS_PASSWORD` | String | _(empty)_ | Redis password (if authentication is enabled) |
+| `REDIS_PASSWORD` | String | _(empty)_ | Defined in `.env.example` (not currently read by `src/config/redis.js`) |
 
 ---
 
@@ -251,9 +256,27 @@ npm run worker
 
 ## API Reference
 
-Base URL: `http://localhost:5001/api/jobs`
+Base URL: `http://localhost:5001`
 
-### 1. Submit a New Job
+### 1. Health Check
+
+Verifies that the Express API server is running and reports process uptime.
+
+- **URL**: `GET /health`
+
+#### Responses
+- **200 OK**:
+```json
+{
+  "status": "ok",
+  "uptime": 12.345,
+  "timestamp": "2026-12-04T04:49:33.000Z"
+}
+```
+
+---
+
+### 2. Submit a New Job
 
 Submits a background task for asynchronous execution.
 
@@ -265,7 +288,8 @@ Submits a background task for asynchronous execution.
 {
   "type": "CSV_IMPORT",
   "payload": {
-    "fileUrl": "sample-validation.csv"
+    "filePath": "/absolute/path/to/users.csv",
+    "batchSize": 100
   }
 }
 ```
@@ -273,6 +297,8 @@ Submits a background task for asynchronous execution.
 #### Request Validation Rules
 - `type` is required and must match supported job types (`CSV_IMPORT`).
 - `payload` is required and must be an object (not an array or scalar).
+- `payload.filePath` is required and must be a non-empty string (trimmed before storage).
+- `payload.batchSize` is optional (defaults to `100`) and, when provided, must be a positive integer.
 
 #### Responses
 - **201 Created**: Job created and enqueued.
@@ -283,7 +309,8 @@ Submits a background task for asynchronous execution.
     "type": "CSV_IMPORT",
     "status": "QUEUED",
     "payload": {
-      "fileUrl": "sample-validation.csv"
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 0,
     "attempts": 0,
@@ -294,16 +321,32 @@ Submits a background task for asynchronous execution.
   }
 }
 ```
-- **400 Bad Request**: Missing or malformed parameters.
+- **400 Bad Request**: Missing or malformed parameters, invalid `CSV_IMPORT` payload fields, or Mongoose `ValidationError` (e.g., unsupported `type`).
 ```json
 {
   "message": "type and a valid payload object are required"
 }
 ```
+```json
+{
+  "message": "payload.filePath must be a non-empty string"
+}
+```
+```json
+{
+  "message": "payload.batchSize must be a positive integer"
+}
+```
+- **500 Internal Server Error**: Unexpected server or queue dispatch failure. *(If BullMQ enqueueing fails, the MongoDB `Job` record is updated to `status: "FAILED"` with the error message).*
+```json
+{
+  "message": "Internal server error"
+}
+```
 
 ---
 
-### 2. Get Job Details & Status
+### 3. Get Job Details & Status
 
 Retrieves the current execution status, progress, and result of a job.
 
@@ -319,13 +362,16 @@ Retrieves the current execution status, progress, and result of a job.
     "type": "CSV_IMPORT",
     "status": "COMPLETED",
     "payload": {
-      "fileUrl": "sample-validation.csv"
+      "filePath": "/absolute/path/to/users.csv",
+      "batchSize": 100
     },
     "progress": 100,
     "attempts": 1,
     "result": {
-      "received": true,
-      "message": "Worker execution verified"
+      "totalRecords": 5,
+      "validRecords": 4,
+      "invalidRecords": 1,
+      "batchesProcessed": 1
     },
     "error": null,
     "createdAt": "2026-11-29T18:00:00.000Z",
